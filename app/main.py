@@ -448,3 +448,156 @@ def import_status(import_id: int):
             return dict(rec)
     finally:
         conn.close()
+
+
+def _index_diagnostics_payload(
+    conn: sqlite3.Connection, import_id: int, index: int, lot_no: str | None
+) -> dict:
+    record = conn.execute(
+        "SELECT import_id, lot_no, version, status, defect_encoding,"
+        " index_diagnostics_retained FROM import_record WHERE import_id = ?",
+        (import_id,),
+    ).fetchone()
+    if record is None or (lot_no is not None and record["lot_no"] != lot_no):
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"import {import_id} not found"
+                if lot_no is None
+                else f"import {import_id} not found for lot {lot_no!r}"
+            ),
+        )
+
+    base = {
+        "lot_no": record["lot_no"],
+        "import_id": import_id,
+        "version": record["version"],
+        "status": record["status"],
+        "index": index,
+    }
+
+    if record["status"] == "staging":
+        return {
+            **base,
+            "available": False,
+            "reason": "import_not_published",
+            "detail": (
+                "this import is still staging; diagnostics are only "
+                "available after it has been published"
+            ),
+            "segments": [],
+        }
+    if record["status"] == "failed":
+        return {
+            **base,
+            "available": False,
+            "reason": "import_failed",
+            "detail": (
+                "this import failed and was rolled back; it never had a "
+                "published version to diagnose"
+            ),
+            "segments": [],
+        }
+    if not record["index_diagnostics_retained"]:
+        return {
+            **base,
+            "available": False,
+            "reason": "legacy_import_without_diagnostics",
+            "detail": (
+                "this import was stored before index diagnostics were "
+                "retained, so its per-segment index meaning was not "
+                "preserved; it cannot be reconstructed without replaying "
+                "the original Arrow stream"
+            ),
+            "segments": [],
+        }
+    if record["defect_encoding"] != "dictionary":
+        return {
+            **base,
+            "available": False,
+            "reason": "no_dictionary_indices",
+            "detail": (
+                "the defect column of this stream was a plain string "
+                "column, so its rows carry no dictionary index"
+            ),
+            "segments": [],
+        }
+
+    rows = conn.execute(
+        "SELECT segment_no, defect_name, code, ref_count, first_row_no"
+        " FROM import_segment_index WHERE import_id = ? AND local_index = ?"
+        " ORDER BY segment_no",
+        (import_id, index),
+    ).fetchall()
+    segments = [
+        {
+            "segment_no": row["segment_no"],
+            "defect_name": row["defect_name"],
+            "defect_code": row["code"],
+            "row_count": row["ref_count"],
+            "first_row_no": row["first_row_no"],
+        }
+        for row in rows
+    ]
+    return {
+        **base,
+        "available": True,
+        "reason": None if segments else "index_not_referenced",
+        "segments": segments,
+    }
+
+
+@app.get("/imports/{import_id}/index-diagnostics")
+def import_index_diagnostics_by_id(
+    import_id: int,
+    index: int = Query(
+        ...,
+        ge=0,
+        description="The raw dictionary index (原始下标) carried by the stream.",
+    ),
+):
+    """同一下标在各段报成了什么缺陷, looked up by import_id alone.
+
+    Same read-only diagnostics as ``/lots/{lot_no}/imports/{import_id}/index
+    -diagnostics``; use that one when the lot number is known so a mismatched
+    lot is rejected rather than silently served.
+    """
+    conn = _connect()
+    try:
+        with read_txn(conn):
+            return _index_diagnostics_payload(conn, import_id, index, lot_no=None)
+    finally:
+        conn.close()
+
+
+@app.get("/lots/{lot_no}/imports/{import_id}/index-diagnostics")
+def import_index_diagnostics(
+    lot_no: str,
+    import_id: int,
+    index: int = Query(
+        ...,
+        ge=0,
+        description="The raw dictionary index (原始下标) carried by the stream.",
+    ),
+):
+    """同一下标在各段报成了什么缺陷 (diagnostics for one raw dictionary index).
+
+    Read-only: it never replays the Arrow stream, it only reads the diagnostics
+    retained alongside the detail at import time.  Only imports that were once
+    published (``committed``/``superseded``) can be queried, so a 换报 or a
+    process restart does not lose the history.  Each segment is interpreted
+    through the dictionary that was in force *for that segment*, including
+    dictionary deltas.
+
+    Only segments that actually reference ``index`` are listed.  A row whose
+    index points at a NULL dictionary entry is still counted, with
+    ``defect_name`` and ``defect_code`` both null.  An import that does not use
+    the index answers with an empty list and an explanatory ``reason``.
+    """
+    conn = _connect()
+    try:
+        with read_txn(conn):
+            return _index_diagnostics_payload(conn, import_id, index, lot_no=lot_no)
+    finally:
+        conn.close()
+

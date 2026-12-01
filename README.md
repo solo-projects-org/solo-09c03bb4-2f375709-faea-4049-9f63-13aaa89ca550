@@ -29,21 +29,39 @@ Arrow IPC 流的每个 record batch 自带字典（或相对上一段的增量�
 - 已经发出去的码永远不会被改成别的名字；
 - 空缺陷名不参与编码，明细里保持 `NULL`。
 
+### 下标诊断随明细一起留存
+
+入仓时逐段记录「该段实际引用了哪些原始下标、各解析成什么名字、各多少行、
+首条明细的 `row_no`」到 `import_segment_index`。这份诊断：
+
+- 和明细在同一个 staging 块里写入，在 commit 事务里补齐整数码并和明细一起
+  对外生效；留存失败则整批失败，上一版明细和诊断继续服务，本次换报不发新码；
+- 按各段当时生效的字典解释，包括字典增量（`emit_dictionary_deltas`）；
+- 只记非空下标；下标指向空的字典项时也记，名字和整数码都是 `null`；
+- 只增不改，已发布（`committed`/`superseded`）的版本永久可查，换报或重启后
+  旧版本仍按旧 `import_id` 查询；
+- 查询只读 `import_segment_index`，不重放 Arrow 流。
+
+老库启动时自动补列，升级前入仓的版本标记为「未留存诊断」，查询时明确说明
+原因而不是猜测；缺陷列是普通字符串的流没有下标，也单独说明。
+
 ### 换报原子生效
 
 一次入仓分两段：
 
-1. **staging**：明细和「本批用到的名字」写入 `detail` / `import_name`，
-   两者都带 `import_id`，此时 `lot.current_import_id` 还指向旧版本，
-   读者完全看不到新数据。写库按 `CASTING_STAGE_CHUNK_ROWS` 分块，每块一个
-   短事务，块与块之间释放 SQLite 写锁，所以大批归码期间其他批次照常发布。
-2. **commit**：一个 `BEGIN IMMEDIATE` 事务里完成「补全/新增码 → 旧版本置
-   `superseded` → 新版本置 `committed` → 切换 `lot.current_import_id`」。
-   读者要么看到旧明细，要么看到新明细加配套码表，不会看到半成品。
+1. **staging**：明细、「本批用到的名字」和下标诊断写入 `detail` / `import_name` /
+   `import_segment_index`，三者都带 `import_id`，此时 `lot.current_import_id`
+   还指向旧版本，读者完全看不到新数据。写库按 `CASTING_STAGE_CHUNK_ROWS` 分块，
+   每块一个短事务，块与块之间释放 SQLite 写锁，所以大批归码（含批量留存诊断）
+   期间其他批次照常发布。
+2. **commit**：一个 `BEGIN IMMEDIATE` 事务里完成「补全/新增码 → 给诊断补整数码
+   → 旧版本置 `superseded` → 新版本置 `committed` → 切换
+   `lot.current_import_id`」。读者要么看到旧明细，要么看到新明细加配套码表和
+   诊断，不会看到半成品。
 
-失败路径（流损坏、缺列、换报并发冲突、写库异常）统一把该 `import_id` 置为
-`failed`，删除其 staging 数据。因为码只在 commit 事务里分配，**失败批次用到的
-缺陷名不会进入码表**，旧明细继续对外服务。
+失败路径（流损坏、缺列、换报并发冲突、写库异常，以及**诊断留存失败**）统一把
+该 `import_id` 置为 `failed`，删除其 staging 数据。因为码只在 commit 事务里分配，
+**失败批次用到的缺陷名不会进入码表**，旧明细和旧诊断继续对外服务。
 
 ### 并发
 
@@ -119,6 +137,33 @@ curl -s 'http://localhost:8000/lots/LOT-2024-001/codes'
 #   {"code":3,"name":"缩松"},{"code":4,"name":"夹渣"}]}
 ```
 
+查同一下标在各段分别报成了什么缺陷：
+
+```bash
+curl -s 'http://localhost:8000/lots/LOT-2024-001/imports/1/index-diagnostics?index=0'
+```
+
+```json
+{"lot_no":"LOT-2024-001","import_id":1,"version":1,"status":"committed",
+ "index":0,"available":true,"reason":null,
+ "segments":[
+  {"segment_no":0,"defect_name":"气孔","defect_code":1,"row_count":2,"first_row_no":0},
+  {"segment_no":1,"defect_name":"缩松","defect_code":3,"row_count":2,"first_row_no":3},
+  {"segment_no":2,"defect_name":"气孔","defect_code":1,"row_count":1,"first_row_no":6}]}
+```
+
+同一下标 0 在第 1 段是「缩松」，其余两段是「气孔」；只列出真正引用了该下标的
+段。换报后的旧版本仍可按旧的 `import_id` 查：
+
+```bash
+python scripts/make_demo_stream.py demo.arrow demo_v2.arrow   # 第二个文件是换报
+curl -s -X POST 'http://localhost:8000/lots/LOT-2024-001/imports' \
+  -H 'content-type: application/vnd.apache.arrow.stream' \
+  --data-binary @demo_v2.arrow
+curl -s 'http://localhost:8000/lots/LOT-2024-001/imports/1/index-diagnostics?index=0'   # 旧版: 气孔/缩松/气孔
+curl -s 'http://localhost:8000/lots/LOT-2024-001/imports/2/index-diagnostics?index=0'   # 新版: 冷隔/缩松/气孔
+```
+
 一次取回「整数码明细 + 配套码表」（同一读快照，二者必然对得上）：
 
 ```bash
@@ -150,6 +195,8 @@ curl -s -X POST 'http://localhost:8000/lots/LOT-2024-001/imports?expected_import
 | GET | `/lots/{lot_no}/pull` | 一次取明细 + 码表（同一快照） |
 | GET | `/lots/{lot_no}/summary` | 按缺陷类别汇总，含各产线分布 |
 | GET | `/lots/{lot_no}/imports` | 该批入仓历史（含 failed 及原因） |
+| GET | `/lots/{lot_no}/imports/{import_id}/index-diagnostics` | 按原始字典下标查该版本各段的缺陷名、整数码、行数、首条 `row_no` |
+| GET | `/imports/{import_id}/index-diagnostics` | 同上，只按 `import_id` 查（不知道批号时用） |
 | GET | `/imports/{import_id}` | 单次入仓状态 |
 | GET | `/codes` | 全局只增码表，可按名字模糊查 |
 
@@ -178,11 +225,16 @@ python -m pytest tests -q
   失败回滚、已发码不可改、IPC file 格式拒绝、零段流不覆盖旧数据、按码过滤、
   单快照取数等 19 项。
 - `tests/test_summary.py`：按缺陷类别 × 产线汇总，含空缺陷名单列统计，2 项。
+- `tests/test_diagnostics.py`：同下标跨段改义、字典增量、空字典项计 null、
+  重复字典项按原始下标区分、未引用下标返回空列表、普通字符串流说明、老批未留存
+  诊断说明、仅已发布版本可查、换报后旧版本仍可查、留存失败保留上一版且不发新码、
+  老库原地迁移，13 项。
 - `tests/test_concurrency.py`：拉起真实 uvicorn，自测大批归码期间其他批次照常
   发布、换报期间旧明细仍可读、换报中途失败不影响旧数据、同批次并发换报只有
-  一个生效、多批并发引入同名新缺陷只发一个码，5 项。
+  一个生效、多批并发引入同名新缺陷只发一个码、大批留存诊断期间诊断可查、
+  重启后诊断仍在，7 项。
 
-合计 26 项，最近一次运行全部通过（约 12 秒）。
+合计 41 项，最近一次运行全部通过（约 24 秒）。
 
 ## 已知限制
 
@@ -194,3 +246,9 @@ python -m pytest tests -q
   测试）；返回前不提供“进行中”的进度百分比，只能通过 `/imports/{id}` 的状态看
   `staging`/`committed`/`failed`。
 - 明细按行存储，未做列存压缩；单批千万行级别需要评估库文件体积与分页性能。
+- 下标诊断按「每段每个被引用的下标」一行留存，量级是各段字典大小之和而不是行数；
+  历史版本（`committed`/`superseded`）的诊断与明细一样永不清理，库文件会随版本数
+  增长，需要归档策略时另行处理。
+- 升级前已经入仓的老版本没有留存诊断，只能返回
+  `legacy_import_without_diagnostics`；要补只能重放原始 Arrow 流，而本服务按设计
+  不保存原始流。

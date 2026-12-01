@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS import_record (
     null_defect_count  INTEGER NOT NULL DEFAULT 0,
     distinct_name_count INTEGER NOT NULL DEFAULT 0,
     new_code_count     INTEGER NOT NULL DEFAULT 0,
+    -- 'dictionary' or 'string'.  NULL means the import predates index
+    -- diagnostics retention (see import_segment_index).
+    defect_encoding    TEXT,
+    -- 1 once this import was processed by the diagnostics-aware importer.
+    -- Legacy imports keep the default 0 and answer with an explicit reason.
+    index_diagnostics_retained INTEGER NOT NULL DEFAULT 0,
     error              TEXT,
     created_at         TEXT NOT NULL,
     finished_at        TEXT,
@@ -69,6 +75,24 @@ CREATE TABLE IF NOT EXISTS detail (
     PRIMARY KEY (import_id, row_no)
 );
 CREATE INDEX IF NOT EXISTS idx_detail_name ON detail(import_id, local_name_id);
+
+-- Diagnostics retained per (import, segment, local dictionary index).
+-- One row per *referenced* index of each segment, written from the dictionary
+-- that segment actually used (including dictionary deltas).  ``defect_name``/
+-- ``code`` are both NULL when the index points at a NULL dictionary entry;
+-- ``ref_count``/``first_row_no`` then describe the rows using that index.
+CREATE TABLE IF NOT EXISTS import_segment_index (
+    import_id      INTEGER NOT NULL,
+    segment_no     INTEGER NOT NULL,
+    local_index    INTEGER NOT NULL,   -- raw index carried by the segment
+    defect_name    TEXT,               -- resolved name, NULL for a NULL entry
+    code           INTEGER,            -- global integer code, NULL for NULL entry
+    ref_count      INTEGER NOT NULL,   -- non-NULL rows using this index
+    first_row_no   INTEGER NOT NULL,   -- row_no of the first such row
+    PRIMARY KEY (import_id, segment_no, local_index)
+);
+CREATE INDEX IF NOT EXISTS idx_segment_index_lookup
+    ON import_segment_index(import_id, local_index);
 
 CREATE TRIGGER IF NOT EXISTS trg_defect_code_no_update
 BEFORE UPDATE ON defect_code
@@ -113,6 +137,32 @@ def connect(
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    _add_missing_columns(
+        conn,
+        "import_record",
+        {
+            # Added with index diagnostics.  Existing rows keep the defaults,
+            # i.e. they are treated as legacy imports without diagnostics.
+            "defect_encoding": "TEXT",
+            "index_diagnostics_retained": "INTEGER NOT NULL DEFAULT 0",
+        },
+    )
+
+
+def _add_missing_columns(
+    conn: sqlite3.Connection, table: str, columns: dict[str, str]
+) -> None:
+    """In-place migration for databases created by an older release.
+
+    ``CREATE TABLE IF NOT EXISTS`` cannot widen an existing table, so new
+    columns are added here.  Legacy imports end up with NULL encoding and
+    ``index_diagnostics_retained = 0``, which the diagnostics API reports as an
+    explicit "not retained" answer rather than a wrong one.
+    """
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for name, ddl in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
 
 class txn:  # noqa: N801 - used as a context manager, lower-case reads better

@@ -5,7 +5,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from .arrow_ingest import ImportProblem, StageCounts, stage_stream
+from .arrow_ingest import DiagnosticsRetentionError, ImportProblem, StageCounts, stage_stream
 from .config import Settings
 from .db import connect, utcnow, write_txn
 
@@ -57,6 +57,7 @@ def _fail_import(conn: sqlite3.Connection, import_id: int, error: str) -> None:
             return
         conn.execute("DELETE FROM detail WHERE import_id = ?", (import_id,))
         conn.execute("DELETE FROM import_name WHERE import_id = ?", (import_id,))
+        conn.execute("DELETE FROM import_segment_index WHERE import_id = ?", (import_id,))
         conn.execute(
             "UPDATE import_record SET status = 'failed', error = ?, finished_at = ?"
             " WHERE import_id = ?",
@@ -191,6 +192,21 @@ def commit_import(
                 " updated_at = excluded.updated_at",
                 (lot_no, import_id, utcnow()),
             )
+            # Detail and diagnostics go live together: both become visible in
+            # the very same transaction that repoints lot.current_import_id.
+            conn.execute(
+                "UPDATE import_segment_index SET code = ("
+                "  SELECT n.code FROM import_name n"
+                "  WHERE n.import_id = import_segment_index.import_id"
+                "    AND n.name = import_segment_index.defect_name"
+                ") WHERE import_id = ? AND defect_name IS NOT NULL",
+                (import_id,),
+            )
+            conn.execute(
+                "UPDATE import_record SET index_diagnostics_retained = 1"
+                " WHERE import_id = ?",
+                (import_id,),
+            )
     except LotConflict:
         _fail_import(conn, import_id, "conflict: lot changed or import no longer staging")
         raise
@@ -249,6 +265,9 @@ def submit_import(
         except ImportProblem as exc:
             _fail_import(conn, import_id, f"invalid stream: {exc}")
             raise
+        except DiagnosticsRetentionError as exc:
+            _fail_import(conn, import_id, f"diagnostics retention failed: {exc}")
+            raise
         except Exception as exc:
             # Storage faults propagate unchanged so the API can answer 503
             # rather than blaming the uploaded payload.
@@ -281,6 +300,10 @@ def recover_stale_imports(settings: Settings) -> int:
                 conn.execute("DELETE FROM detail WHERE import_id = ?", (row["import_id"],))
                 conn.execute(
                     "DELETE FROM import_name WHERE import_id = ?", (row["import_id"],)
+                )
+                conn.execute(
+                    "DELETE FROM import_segment_index WHERE import_id = ?",
+                    (row["import_id"],),
                 )
                 conn.execute(
                     "UPDATE import_record SET status = 'failed',"

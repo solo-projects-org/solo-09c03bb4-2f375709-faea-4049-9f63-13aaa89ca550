@@ -37,11 +37,24 @@ class ImportProblem(ValueError):
     """A problem with the submitted stream; the import must not commit."""
 
 
+class DiagnosticsRetentionError(sqlite3.Error):
+    """Index diagnostics could not be stored with the detail.
+
+    Treated as a storage failure: the import must not publish, because
+    diagnostics and detail are only useful when they describe the same
+    published version.
+    """
+
+
 @dataclass(frozen=True)
 class StageCounts:
     row_count: int
     null_defect_count: int
     distinct_name_count: int
+    # How the defect column was encoded in this stream: 'dictionary' or
+    # 'string'.  Recorded so the diagnostics API can explain why a stream has
+    # no index-level data.
+    defect_encoding: str
 
 
 def _normalise(name: str) -> str:
@@ -153,6 +166,45 @@ def _read_batches(reader: ipc.RecordBatchStreamReader):
         yield batch
 
 
+@dataclass(frozen=True)
+class SegmentIndices:
+    """Index-level facts for one segment, resolved through *its own* dictionary.
+
+    ``rows`` maps each referenced raw index to ``(name, ref_count, first_row_no)``
+    where ``name`` is the dictionary entry (possibly ``None``) and the counts
+    only cover non-NULL indices.  Indices of NULL rows are absent: the API
+    reports only indices that actually reference a value.
+    """
+
+    rows: dict[int, tuple[str | None, int, int]]
+
+
+def _segment_indices(column: pa.Array) -> SegmentIndices:
+    """Summarise a dictionary column without concatenating segments.
+
+    ``column.dictionary`` is the *effective* dictionary for this record batch:
+    with ``emit_dictionary_deltas`` pyarrow presents delta-extended segments as
+    a single dictionary, so indices stay in the same numbering they used in the
+    stream.  Duplicate dictionary entries (possible with deltas that re-add a
+    name) are distinct indices and each gets its own row.
+    """
+    if not pa.types.is_dictionary(column.type):
+        return SegmentIndices(rows={})
+    indices = column.indices.to_pylist()
+    dictionary = column.dictionary.to_pylist()
+    rows: dict[int, tuple[str | None, int, int]] = {}
+    for offset, index in enumerate(indices):
+        if index is None:
+            continue
+        name = dictionary[index] if 0 <= index < len(dictionary) else None
+        current = rows.get(index)
+        if current is None:
+            rows[index] = (name, 1, offset)
+        else:
+            rows[index] = (current[0], current[1] + 1, current[2])
+    return SegmentIndices(rows=rows)
+
+
 def stage_stream(
     conn: sqlite3.Connection,
     import_id: int,
@@ -168,22 +220,31 @@ def stage_stream(
     version.  Short per-chunk transactions release the SQLite writer lock
     between chunks so other lots can commit while a large stream is staged.
 
-    Raises ``ImportProblem`` only for problems with the submitted data.  I/O
+    Index diagnostics (which raw dictionary index each segment used and what
+    it meant *there*) are staged in those same chunk transactions, so a large
+    diagnostics retention does not hold the writer lock any longer than the
+    detail itself.
+
+    Raises ``ImportProblem`` only for problems with the submitted data.
+    ``DiagnosticsRetentionError`` flags a failure to persist diagnostics; I/O
     and database errors propagate unchanged.
     """
     name_to_local: dict[str, int] = {}
     next_local = 1
     pending_new_names: list[str] = []
     detail_rows: list[tuple] = []
+    # (segment_no, local_index) -> [name, ref_count, first_row_no]
+    pending_indices: dict[tuple[int, int], list] = {}
     row_count = 0
     null_defect_count = 0
     segment_no = -1
+    defect_encoding = "string"
 
     stream = open(path, "rb")
 
     def flush() -> None:
-        nonlocal pending_new_names, detail_rows
-        if not pending_new_names and not detail_rows:
+        nonlocal pending_new_names, detail_rows, pending_indices
+        if not pending_new_names and not detail_rows and not pending_indices:
             return
         with write_txn(conn):
             if pending_new_names:
@@ -200,13 +261,33 @@ def stage_stream(
                     " part_no, line_no, local_name_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     detail_rows,
                 )
+            if pending_indices:
+                try:
+                    conn.executemany(
+                        "INSERT INTO import_segment_index(import_id, segment_no,"
+                        " local_index, defect_name, code, ref_count, first_row_no)"
+                        " VALUES (?, ?, ?, ?, NULL, ?, ?)"
+                        " ON CONFLICT(import_id, segment_no, local_index) DO UPDATE SET"
+                        " ref_count = import_segment_index.ref_count + excluded.ref_count,"
+                        " first_row_no = MIN(import_segment_index.first_row_no,"
+                        "                    excluded.first_row_no)",
+                        [
+                            (import_id, seg, index, name, count, first_row)
+                            for (seg, index), (name, count, first_row) in pending_indices.items()
+                        ],
+                    )
+                except sqlite3.Error as exc:
+                    raise DiagnosticsRetentionError(
+                        f"cannot retain index diagnostics for import {import_id}: {exc}"
+                    ) from exc
             conn.execute(
                 "UPDATE import_record SET row_count = ?, null_defect_count = ?,"
-                " distinct_name_count = ? WHERE import_id = ?",
-                (row_count, null_defect_count, len(name_to_local), import_id),
+                " distinct_name_count = ?, defect_encoding = ? WHERE import_id = ?",
+                (row_count, null_defect_count, len(name_to_local), defect_encoding, import_id),
             )
         pending_new_names = []
         detail_rows = []
+        pending_indices = {}
         if throttle_ms > 0:
             time.sleep(throttle_ms / 1000.0)
 
@@ -221,6 +302,10 @@ def stage_stream(
         except (pa.ArrowException, OSError, ValueError) as exc:
             raise ImportProblem(f"invalid Arrow IPC stream: {exc}") from exc
 
+        defect_column_type = schema.field(columns.defect_name).type
+        if pa.types.is_dictionary(defect_column_type):
+            defect_encoding = "dictionary"
+
         for batch in _read_batches(reader):
             segment_no += 1
             if batch.num_rows == 0:
@@ -229,12 +314,29 @@ def stage_stream(
             part_values = _text_values(
                 batch.column(columns.part_no), "part_no", allow_int=True
             )
-            defect_values = _text_values(batch.column(columns.defect_name), "defect_name")
+            defect_column = batch.column(columns.defect_name)
+            defect_values = _text_values(defect_column, "defect_name")
             line_values: Iterable[str | None] = (
                 _text_values(batch.column(columns.line_no), "line_no", allow_int=True)
                 if columns.line_no is not None
                 else [None] * batch.num_rows
             )
+
+            # Diagnostic facts are resolved through *this* segment's effective
+            # dictionary (delta-extended dictionaries arrive pre-merged), so
+            # index 0 can be recorded with a different name per segment.
+            first_row_of_batch = row_count
+            for index, (name, count, first_offset) in _segment_indices(
+                defect_column
+            ).rows.items():
+                key = (segment_no, index)
+                first_row = first_row_of_batch + first_offset
+                existing = pending_indices.get(key)
+                if existing is None:
+                    pending_indices[key] = [name, count, first_row]
+                else:
+                    existing[1] += count
+                    existing[2] = min(existing[2], first_row)
 
             for offset, (part_no, defect_name, line_no) in enumerate(
                 zip(part_values, defect_values, line_values, strict=True)
@@ -281,4 +383,5 @@ def stage_stream(
         row_count=row_count,
         null_defect_count=null_defect_count,
         distinct_name_count=len(name_to_local),
+        defect_encoding=defect_encoding,
     )

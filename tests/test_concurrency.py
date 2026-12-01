@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -42,8 +43,8 @@ def _wait_ready(url: str, timeout: float = 30.0) -> None:
     raise RuntimeError("server did not become ready")
 
 
-@pytest.fixture()
-def server(tmp_path):
+@contextmanager
+def _serve(tmp_path):
     port = _free_port()
     env = dict(os.environ)
     env.update(
@@ -84,6 +85,13 @@ def server(tmp_path):
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@pytest.fixture()
+def server(tmp_path):
+    with _serve(tmp_path) as value:
+        yield value
+
 
 
 def _post(base: str, lot: str, stream: bytes, **params):
@@ -343,3 +351,93 @@ def test_two_concurrent_replacements_of_same_lot_one_wins(server):
     current = httpx.get(f"{base}/lots/LOT-Y").json()
     assert current["row_count"] == 8_000
     assert current["status"] == "committed"
+
+
+def _seed_demo(base: str, lot: str) -> dict:
+    stream = make_stream(
+        [
+            make_batch(["P-1", "P-2"], [None, None],
+                       dictionary=["气孔", "砂眼"], indices=[0, 1]),
+            make_batch(["P-3"], [None], dictionary=["缩松"], indices=[0]),
+        ]
+    )
+    resp = _post(base, lot, stream)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _diagnostics(base: str, lot: str, import_id: int, index: int) -> dict:
+    resp = httpx.get(
+        f"{base}/lots/{lot}/imports/{import_id}/index-diagnostics",
+        params={"index": index},
+        timeout=10.0,
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_diagnostics_are_readable_while_a_large_replacement_is_staged(server):
+    """Retaining diagnostics for a big lot must not block reads of other lots,
+    and the published version's diagnostics stay readable during 换报."""
+    base, _ = server
+    first = _seed_demo(base, "LOT-D")
+    other = _seed_demo(base, "LOT-OTHER")
+
+    import threading
+
+    big = _big_stream(20_000, ["气孔", "砂眼", "缩松", "夹渣", "冷隔", "裂纹"])
+    outcome: dict = {}
+
+    def replace() -> None:
+        outcome["resp"] = _post(base, "LOT-D", big)
+
+    thread = threading.Thread(target=replace)
+    thread.start()
+
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        records = httpx.get(f"{base}/lots/LOT-D/imports").json()["imports"]
+        if any(r["status"] == "staging" for r in records):
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("replacement never entered staging")
+
+    # while staging, the old diagnostics are unchanged and other lots can
+    # publish and be diagnosed without waiting for the big import.
+    seen = []
+    for _ in range(5):
+        seen.append(_diagnostics(base, "LOT-D", first["import_id"], 0))
+        time.sleep(0.02)
+    published_other = _seed_demo(base, "LOT-OTHER-2")
+    other_diag = _diagnostics(base, "LOT-OTHER-2", published_other["import_id"], 0)
+
+    thread.join(timeout=300)
+    assert not thread.is_alive()
+    assert outcome["resp"].status_code == 200, outcome["resp"].text
+
+    for payload in seen:
+        assert payload["status"] == "committed"
+        assert [s["defect_name"] for s in payload["segments"]] == ["气孔", "缩松"]
+    assert [s["defect_name"] for s in other_diag["segments"]] == ["气孔", "缩松"]
+    still_there = _diagnostics(base, "LOT-OTHER", other["import_id"], 0)
+    assert [s["defect_name"] for s in still_there["segments"]] == ["气孔", "缩松"]
+
+    # the new version is diagnosable too; segment 1 of the big stream maps
+    # index 0 to the next rotated name.
+    new = _diagnostics(base, "LOT-D", outcome["resp"].json()["import_id"], 0)
+    assert new["available"] is True
+    assert [s["segment_no"] for s in new["segments"]] == list(range(8))
+    assert new["segments"][0]["defect_name"] == "气孔"
+    assert new["segments"][1]["defect_name"] == "砂眼"
+
+
+def test_diagnostics_survive_a_server_restart(tmp_path):
+    with _serve(tmp_path) as (base, _):
+        first = _seed_demo(base, "LOT-RESTART")
+        before = _diagnostics(base, "LOT-RESTART", first["import_id"], 0)
+    # same database file, brand new process
+    with _serve(tmp_path) as (base, _):
+        after = _diagnostics(base, "LOT-RESTART", first["import_id"], 0)
+    assert after == before
+    assert [s["defect_name"] for s in after["segments"]] == ["气孔", "缩松"]
